@@ -390,6 +390,35 @@ export async function createInrPass(user, period) {
 
 // Checks a payment with Razorpay itself (never trusts the browser), captures it if needed and saves the pass.
 // uh: the buyer's user hash, or null to take it from the order (used by the webhook).
+// For the owner's /stats page: every Razorpay (India) payment since a date, read straight from Razorpay,
+// so a payment shows up even if the browser closed before the Pro pass was saved. Amounts are in rupees.
+// Only the payment method is kept: never the buyer's phone number, email or UPI ID.
+export async function inrPayments(sinceISO) {
+  if (!razorpayEnabled()) return null;
+  const from = Math.floor(Date.parse(sinceISO) / 1000), to = Math.floor(Date.now() / 1000);
+  const rows = [];
+  for (let skip = 0; skip < 2000; skip += 100) {
+    const r = await rzp(`/payments?from=${from}&to=${to}&count=100&skip=${skip}`);
+    if (!r.ok || !r.d) { console.error("Razorpay payments list failed", r.status, r.d && r.d.error); if (!rows.length) return { error: true, payments: [] }; break; }
+    const items = r.d.items || [];
+    rows.push(...items);
+    if (items.length < 100) break;
+  }
+  const rs = paise => Math.round(Number(paise || 0)) / 100;
+  const yearMin = INR_PRICE("year");
+  const payments = rows.map(p => {
+    const amount = rs(p.amount), refunded = rs(p.amount_refunded), fee = rs(p.fee), tax = rs(p.tax);
+    const paid = p.status === "captured" || p.status === "refunded";
+    return {
+      id: String(p.id || "").slice(4, 10) + "…", time: new Date(Number(p.created_at) * 1000).toISOString(), status: p.status,
+      method: p.method === "upi" ? "UPI" : p.method === "card" ? ((p.card && p.card.network) || "Card") : p.method === "wallet" ? (p.wallet || "Wallet") : p.method === "netbanking" ? "Net banking" : String(p.method || ""),
+      period: amount >= yearMin ? "year" : "month",
+      amount, refunded, fee: paid ? fee : 0, tax: paid ? tax : 0, net: paid ? Math.round((amount - refunded - fee) * 100) / 100 : 0,
+    };
+  }).sort((a, b) => b.time.localeCompare(a.time));
+  return { payments };
+}
+
 export async function saveInrPayment(paymentId, uh) {
   if (!/^pay_[A-Za-z0-9]{6,30}$/.test(String(paymentId || ""))) throw { status: 400, code: "bad_payment" };
   let p = await rzp("/payments/" + paymentId);
