@@ -89,6 +89,7 @@ const $ = id => document.getElementById(id);
 let days = 30, data = null, metric = "users";
 const usd = (x, d = 2) => (x < 0 ? "−$" : "$") + Math.abs(x).toFixed(d);
 const n = x => Number(x || 0).toLocaleString();
+const inr = x => (x < 0 ? "−₹" : "₹") + Math.abs(Number(x || 0)).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const TOOL_NAMES = { analyze: "AI Detector / Essay Check", humanize: "Humanizer", plagiarism: "Plagiarism", review: "Grammar", rewrite: "Paraphraser", cite: "Citations", original: "Rewrite (original)" };
 
@@ -162,7 +163,7 @@ function render() {
       ${tile("Returning users", n(s.returningUsers || 0), s.users ? `${Math.round((s.returningUsers || 0) / s.users * 100)}% came back from before` : "used EssayWiz before this period")}
       ${tile("Checks run", n(s.checks), `${n(s.words)} words · ${n(s.limitHits)} hit a free limit`)}
       ${tile("Pro members", n(s.proActive), `${conv} · ${n(s.proSignups)} sign-ups`)}
-      ${tile("Revenue (after PayPal fees)", usd(s.net), data.billing ? `${usd(s.gross)} paid − ${usd(s.fees)} fees` : "PayPal not connected")}
+      ${tile("Revenue (after fees)", usd(s.net), (data.billing || data.razorpay) ? `${usd(s.gross)} paid − ${usd(s.fees)} fees · PayPal + India` : "PayPal and Razorpay not connected")}
       ${tile("Claude cost", usd(s.claudeCost || 0, (s.claudeCost || 0) < 1 ? 4 : 2), `${usd(s.costPerCheck, 4)} per check (all AI) · ${usd(s.ownerAiCost, 4)} from your own tests`)}
       ${tile("Sapling cost (AI detector)", usd(s.detectorCost || 0, (s.detectorCost || 0) < 1 ? 4 : 2), "outside AI detector, paid per check")}
       ${tile("Fixed costs", usd(s.fixed), s.fixedMonthly ? `${usd(s.fixedMonthly)}/month, prorated` : "set FIXED_MONTHLY_COSTS_USD")}
@@ -176,11 +177,12 @@ function render() {
         </div></div>
       <div class="chart" id="chart"></div>
     </div>
+    ${indiaCard()}
     ${loginsCard()}
     ${reviewsCard()}
     <div class="card"><h2>By tool</h2><div class="tbl">${toolTable()}</div></div>
     <div class="card"><details><summary>Daily numbers (table)</summary><div class="tbl">${dailyTable()}</div></details>
-      <p class="note">Claude cost is estimated from the tokens each request used and Anthropic's published prices; your Anthropic Console shows the exact bill. Sapling cost is estimated at $0.005 per 1,000 characters; your Sapling dashboard shows the exact bill. Revenue comes straight from PayPal. Numbers start from when tracking was switched on.</p></div>`;
+      <p class="note">Claude cost is estimated from the tokens each request used and Anthropic's published prices; your Anthropic Console shows the exact bill. Sapling cost is estimated at $0.005 per 1,000 characters; your Sapling dashboard shows the exact bill. Revenue comes straight from PayPal and Razorpay; rupee payments are added to the USD totals at ₹${data.inr ? data.inr.rate : 88} = $1 (set INR_PER_USD to change it). Numbers start from when tracking was switched on.</p></div>`;
   document.querySelectorAll("[data-m]").forEach(b => { b.setAttribute("aria-pressed", b.dataset.m === metric); b.onclick = () => { metric = b.dataset.m; render(); }; });
   drawChart();
   document.querySelectorAll("[data-rv]").forEach(b => b.onclick = async () => {
@@ -192,6 +194,24 @@ function render() {
   });
 }
 
+function indiaCard() {
+  const I = data.inr;
+  if (!I) return `<div class="card"><h2>India payments (Razorpay)</h2><p class="note">Razorpay isn't connected (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Vercel).</p></div>`;
+  const when = t => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const st = p => p.status === "captured" ? (p.refunded ? `<span style="color:var(--bad)">Part refunded</span>` : `<span style="color:var(--good)">Paid</span>`) : p.status === "refunded" ? `<span style="color:var(--bad)">Refunded</span>` : p.status === "failed" ? `<span class="note">Failed</span>` : esc(p.status);
+  const rows = I.list.length ? `<table><thead><tr><th>When</th><th>Plan</th><th>Paid with</th><th class="r">Amount</th><th class="r">Razorpay fee</th><th class="r">You get</th><th>Status</th></tr></thead><tbody>${
+    I.list.map(p => `<tr><td>${when(p.time)}</td><td>${p.period === "year" ? "1 year" : "1 month"}</td><td>${esc(p.method)}</td><td class="r">${inr(p.amount)}</td><td class="r">${p.fee ? inr(p.fee) : "–"}</td><td class="r">${p.net ? inr(p.net) : "–"}</td><td>${st(p)}</td></tr>`).join("")}</tbody></table>` : `<p class="note">No rupee payments in this period yet.</p>`;
+  return `<div class="card"><h2>India payments (Razorpay)</h2>
+    <div class="tiles">
+      ${tile("Rupee revenue (after fees)", inr(I.net), `≈ ${usd(I.netUsd)} · ${inr(I.gross)} paid${I.refunded ? ` − ${inr(I.refunded)} refunded` : ""}`, I.net > 0 ? "pos" : "")}
+      ${tile("Payments", n(I.payments), `${n(I.months)} monthly · ${n(I.years)} yearly`)}
+      ${tile("Razorpay fees", inr(I.fees), `includes ${inr(I.tax)} GST`)}
+      ${tile("Failed attempts", n(I.failed), "students who tried to pay but it didn't go through")}
+    </div>
+    ${I.error ? `<p class="note" style="color:var(--bad)">Couldn't read every payment from Razorpay just now; refresh in a minute.</p>` : ""}
+    <div class="tbl">${rows}</div>
+    <p class="note">Read straight from Razorpay, so a payment shows here even if the student closed the page before Pro switched on. Buyers' phone numbers, emails and UPI IDs aren't shown.</p></div>`;
+}
 function loginsCard() {
   const L = data.logins; if (!L) return "";
   const when = r => r.at ? new Date(r.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : new Date(r.day + "T12:00:00").toLocaleDateString([], { month: "short", day: "numeric" });
