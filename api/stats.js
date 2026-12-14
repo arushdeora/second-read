@@ -1,9 +1,9 @@
-// Owner-only numbers for the /stats page: users, usage, Claude cost, PayPal revenue and profit.
+// Owner-only numbers for the /stats page: users, usage, Claude cost, PayPal + Razorpay (India) revenue and profit.
 // POST { days: 30 } with the owner's Google sign-in. Everyone else gets 403.
 // The owner's Jarvis app on the laptop can also read it with the private key in STATS_KEY (header x-stats-key).
 import { timingSafeEqual } from "node:crypto";
 import { guard, fail } from "./_lib.js";
-import { isOwner, subscriptionReport, billingEnabled } from "./_billing.js";
+import { isOwner, subscriptionReport, billingEnabled, razorpayEnabled, inrPayments } from "./_billing.js";
 import { dbEnabled } from "./_db.js";
 import { selectAll, priceOf, SEARCH_PRICE } from "./_stats.js";
 
@@ -70,10 +70,13 @@ export default async function handler(req, res) {
       t.checks++; t.words += Number(e.words) || 0; t.cost += cost;
     }
 
-    // Revenue: actual PayPal payments for every subscription we've seen.
+    // Revenue: actual PayPal payments for every subscription we've seen, plus Razorpay (India) payments
+    // read straight from Razorpay (so Razorpay passes in the subscriptions table are skipped here, to avoid counting them twice).
     let gross = 0, fees = 0, net = 0, proActive = 0; const currencies = new Set(), subStatus = {}, subList = [];
+    const isInr = id => /^PASS-[MY]-pay_/.test(String(id || ""));
+    const inrList = razorpayEnabled() ? await inrPayments(sinceISO).catch(e => { console.error("Razorpay stats failed", e && e.message); return { error: true, payments: [] }; }) : null;
     if (billingEnabled()) {
-      const reports = await Promise.all(subs.slice(0, 100).map(s => subscriptionReport(s.id, sinceISO).catch(() => null)));
+      const reports = await Promise.all(subs.filter(s => !isInr(s.id)).slice(0, 100).map(s => subscriptionReport(s.id, sinceISO).catch(() => null)));
       subList.push(...reports.filter(Boolean).map(r => ({ id: r.id.slice(0, 6) + "…", status: r.status, plan: r.plan || null, lastPayment: r.lastPayment || null, nextBilling: r.nextBilling || null, check: r.check || null })));
       for (const r of reports.filter(Boolean)) {
         if (r.status === "ACTIVE") proActive++;
@@ -83,6 +86,35 @@ export default async function handler(req, res) {
           const d = daily[String(p.time).slice(0, 10)]; if (d) d.revenue += p.net;
         }
       }
+    }
+
+    // One-time Pro passes (PayPal or Razorpay) never show as ACTIVE subscriptions: count a pass as a
+    // Pro member while it is still running (1 month = 31 days, 1 year = 366 days from when it was bought).
+    for (const sub of subs) {
+      const m = /^PASS-([MY])-/.exec(String(sub.id || "")); if (!m) continue;
+      const end = Date.parse(sub.created_at) + (m[1] === "Y" ? 366 : 31) * 864e5;
+      if (end > now.getTime()) proActive++;
+    }
+
+    // India: rupee totals for the stats page, and the same money in USD (at INR_PER_USD) inside the overall revenue.
+    let inr = null;
+    if (inrList) {
+      const rate = Number(env("INR_PER_USD") || 88) || 88, toUsd = x => x / rate;
+      const paid = inrList.payments.filter(p => p.status === "captured" || p.status === "refunded");
+      const sum = k => Math.round(paid.reduce((t, p) => t + p[k], 0) * 100) / 100;
+      for (const p of paid) {
+        gross += toUsd(p.amount - p.refunded); fees += toUsd(p.fee); net += toUsd(p.net);
+        const d = daily[p.time.slice(0, 10)]; if (d) d.revenue += toUsd(p.net);
+      }
+      if (paid.length) currencies.add("USD");
+      inr = {
+        error: !!inrList.error, rate, payments: paid.length,
+        months: paid.filter(p => p.period === "month" && p.status === "captured").length, years: paid.filter(p => p.period === "year" && p.status === "captured").length,
+        refunds: paid.filter(p => p.refunded > 0).length, failed: inrList.payments.filter(p => p.status === "failed").length,
+        gross: sum("amount"), refunded: sum("refunded"), fees: sum("fee"), tax: sum("tax"), net: sum("net"),
+        netUsd: round(sum("net") / rate),
+        list: inrList.payments.filter(p => p.status !== "created").slice(0, 100),
+      };
     }
 
     const fixedMonthly = Number(env("FIXED_MONTHLY_COSTS_USD")) || 0;
@@ -127,7 +159,7 @@ export default async function handler(req, res) {
       daily: dayList.map(d => ({ day: d, users: daily[d].users.size, newUsers: daily[d].newUsers, returning: Math.max(0, daily[d].users.size - daily[d].newUsers), checks: daily[d].checks, cost: round(daily[d].cost, 4), claude: round(daily[d].claude, 4), detector: round(daily[d].detector, 4), revenue: round(daily[d].revenue) })),
       logins,
       tools: Object.values(tools).map(t => ({ ...t, cost: round(t.cost, 4), avgCost: round(t.cost / t.checks, 4) })).sort((a, b) => b.checks - a.checks),
-      billing: billingEnabled(),
+      billing: billingEnabled(), razorpay: razorpayEnabled(), inr,
       reviews: {
         count: reviews.length,
         average: reviews.length ? round(reviews.reduce((n, r) => n + (Number(r.score) || 0), 0) / reviews.length, 1) : 0,
